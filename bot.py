@@ -247,14 +247,27 @@ async def enviar_selector_paginas(bot, chat_id, cat_key, texto="Selecciona tu p�
 # --- MENÚ USUARIO ---
 
 async def enviar_menu_usuario(bot, chat_id, user_id):
+    """
+    El texto y los botones del menú son completamente independientes:
+    - El texto usa el personalizado si existe, o el mensaje de bienvenida por defecto.
+    - Los botones usan 'botones_raw' si el admin los configuró manualmente;
+      si no, se genera automáticamente la lista de categorías.
+    Editar uno nunca borra ni afecta al otro.
+    """
     doc = get_mensaje_bot("menu")
-    if doc.get("text") or doc.get("media_file_id"):
-        await enviar_mensaje_doc(bot, chat_id, doc, user_id)
-    else:
-        cats = get_categorias()
-        if not cats:
-            await bot.send_message(chat_id=chat_id, text="No hay categorías disponibles aún.")
-            return
+    texto = doc.get("text")
+    media_file_id = doc.get("media_file_id")
+    media_type = doc.get("media_type")
+    botones_raw = doc.get("botones_raw")
+
+    if user_id and texto and "{MENTION}" in texto:
+        texto = texto.replace("{MENTION}", f"[usuario](tg://user?id={user_id})")
+
+    cats = get_categorias()
+
+    if botones_raw:
+        markup = parsear_botones_usuario(botones_raw, user_id)
+    elif cats:
         keyboard = []
         row = []
         for cat in cats:
@@ -262,11 +275,19 @@ async def enviar_menu_usuario(bot, chat_id, user_id):
             if len(row) == 2:
                 keyboard.append(row); row = []
         if row: keyboard.append(row)
-        await bot.send_message(
-            chat_id=chat_id,
-            text="¡Bienvenido! Estas son las categorías disponibles:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
+        markup = InlineKeyboardMarkup(keyboard)
+    else:
+        markup = None
+
+    if not texto:
+        texto = "¡Bienvenido! Estas son las categorías disponibles:" if cats or botones_raw else "No hay categorías disponibles aún."
+
+    if media_type == "photo" and media_file_id:
+        await bot.send_photo(chat_id=chat_id, photo=media_file_id, caption=texto, reply_markup=markup, parse_mode="Markdown")
+    elif media_type == "video" and media_file_id:
+        await bot.send_video(chat_id=chat_id, video=media_file_id, caption=texto, reply_markup=markup, parse_mode="Markdown")
+    else:
+        await bot.send_message(chat_id=chat_id, text=texto, reply_markup=markup, parse_mode="Markdown")
 
 async def enviar_pagina_categoria(bot, chat_id, user_id, cat_key, pagina):
     media_list = get_media_categoria(cat_key)
@@ -717,6 +738,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "adm_editar_menu":
         await query.edit_message_text(
             "🏠 **Editor de Menú Principal**\n\n"
+            "El texto y los botones son independientes: editar uno no afecta al otro.\n\n"
+            "Si no configuras botones manualmente, se mostrará automáticamente la lista de categorías.\n\n"
             "Formato de botones:\n"
             "`Nombre - nombreClave` (abre esa categoría)\n"
             "`Nombre - menu` (vuelve al menú)\n"
@@ -759,8 +782,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg_key = resto[len("texto_"):]
             estado_panel[user_id]["step"] = f"msgedit_texto_{msg_key}"
             await query.edit_message_text(
-                f"📝 Envía el nuevo texto para este mensaje:\n\n"
-                f"Puedes usar:\n`[TEXTO]:` tu texto\n`[BOTONES]:` botones",
+                f"📝 Envía el nuevo texto para este mensaje.\n"
+                f"Solo se actualizará el texto: los botones y la multimedia quedan intactos.",
                 parse_mode="Markdown",
                 reply_markup=boton_atras(f"adm_msgedit_preview_{msg_key}")
             )
