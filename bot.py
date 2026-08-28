@@ -177,29 +177,50 @@ async def enviar_mensaje_doc(bot, chat_id, doc, user_id=None, pagina=None):
     elif texto:
         await bot.send_message(chat_id=chat_id, text=texto, reply_markup=markup, parse_mode="Markdown")
 
-# --- ENVÍO EN ÁLBUMES ---
+# --- ENVÍO RESPETANDO ORDEN (álbumes para foto/video consecutivos, documentos como tope) ---
+
+GROUPABLE = {"photo", "video"}
 
 async def enviar_media_en_albums(bot, chat_id, items):
-    for i in range(0, len(items), ALBUM_SIZE):
-        chunk = items[i:i + ALBUM_SIZE]
-        try:
-            if len(chunk) == 1:
-                item = chunk[0]
-                if item["tipo"] == "photo":
-                    await bot.send_photo(chat_id=chat_id, photo=item["file_id"])
-                elif item["tipo"] == "video":
-                    await bot.send_video(chat_id=chat_id, video=item["file_id"])
-            else:
-                media_group = []
-                for item in chunk:
+    buffer = []
+
+    async def flush_buffer():
+        if not buffer:
+            return
+        for i in range(0, len(buffer), ALBUM_SIZE):
+            chunk = buffer[i:i + ALBUM_SIZE]
+            try:
+                if len(chunk) == 1:
+                    item = chunk[0]
                     if item["tipo"] == "photo":
-                        media_group.append(InputMediaPhoto(item["file_id"]))
+                        await bot.send_photo(chat_id=chat_id, photo=item["file_id"])
                     elif item["tipo"] == "video":
-                        media_group.append(InputMediaVideo(item["file_id"]))
-                if media_group:
-                    await bot.send_media_group(chat_id=chat_id, media=media_group)
-        except Exception as e:
-            logging.warning(f"Error enviando álbum: {e}")
+                        await bot.send_video(chat_id=chat_id, video=item["file_id"])
+                else:
+                    media_group = []
+                    for item in chunk:
+                        if item["tipo"] == "photo":
+                            media_group.append(InputMediaPhoto(item["file_id"]))
+                        elif item["tipo"] == "video":
+                            media_group.append(InputMediaVideo(item["file_id"]))
+                    if media_group:
+                        await bot.send_media_group(chat_id=chat_id, media=media_group)
+            except Exception as e:
+                logging.warning(f"Error enviando álbum: {e}")
+        buffer.clear()
+
+    for item in items:
+        if item["tipo"] in GROUPABLE:
+            buffer.append(item)
+        else:
+            # Documento (.rar, etc.) actúa como tope: corta el álbum acumulado y se envía aparte
+            await flush_buffer()
+            try:
+                await bot.send_document(chat_id=chat_id, document=item["file_id"])
+            except Exception as e:
+                logging.warning(f"Error enviando documento: {e}")
+
+    await flush_buffer()
 
 # --- SELECTOR DE PÁGINAS ---
 
@@ -268,7 +289,6 @@ async def enviar_pagina_categoria(bot, chat_id, user_id, cat_key, pagina):
     if doc_final.get("text") or doc_final.get("media_file_id") or doc_final.get("botones_raw"):
         await enviar_mensaje_doc(bot, chat_id, doc_final, user_id, pagina + 1)
 
-    # Selector de páginas siempre al final
     await enviar_selector_paginas(bot, chat_id, cat_key)
 
 # --- TECLADOS ADMIN ---
@@ -447,10 +467,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             file_id = msg.video.file_id
             file_unique_id = msg.video.file_unique_id
             tipo = "video"
+        elif msg.document:
+            file_id = msg.document.file_id
+            file_unique_id = msg.document.file_unique_id
+            tipo = "document"
 
         if file_id:
             if col_media.find_one({"categoria_key": cat_key, "file_unique_id": file_unique_id}):
-                pass
+                pass  # Duplicado: se ignora en silencio
             else:
                 orden = media_count(cat_key)
                 col_media.insert_one({
@@ -462,7 +486,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 })
         else:
             await update.message.reply_text(
-                "⚠️ Solo se aceptan fotos y videos.",
+                "⚠️ Solo se aceptan fotos, videos o archivos.",
                 reply_markup=boton_listo(f"adm_subir_listo_{cat_key}")
             )
         return
@@ -613,7 +637,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         estado_panel[user_id]["cat_temp"] = cat_key
         cat = get_categoria(cat_key)
         await query.edit_message_text(
-            f"📤 Enviame las fotos/videos para *{cat['nombre']}*.\n"
+            f"📤 Enviame fotos, videos o archivos para *{cat['nombre']}*.\n"
+            f"Los archivos (.rar, etc.) se guardan por separado y respetan el orden de llegada.\n"
             f"Los duplicados serán ignorados automáticamente.\n"
             f"Cuando termines pulsa ✅ Listo.",
             parse_mode="Markdown",
