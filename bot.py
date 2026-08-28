@@ -362,113 +362,7 @@ def boton_atras(cb):
 
 def boton_listo(cb):
     return InlineKeyboardMarkup([[InlineKeyboardButton("✅ Listo", callback_data=cb)]])
-
-# --- MANEJADORES ---
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if update.effective_chat.type != "private": return
-
-    if is_admin(user_id):
-        await update.message.reply_text(
-            "🗄️ **Panel de Almacenamiento**",
-            parse_mode="Markdown",
-            reply_markup=menu_admin_principal()
-        )
-        return
-
-    if user_id in estado_usuario and estado_usuario[user_id].get("acceso"):
-        await enviar_menu_usuario(context.bot, update.effective_chat.id, user_id)
-    else:
-        await update.message.reply_text(
-            "🔐 Envía tu contraseña de acceso o la contraseña de administrador."
-        )
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message: return
-    user_id = update.effective_user.id if update.effective_user else None
-    text = update.message.text or ""
-    chat = update.effective_chat
-    if chat.type != "private": return
-
-    txt = text.strip()
-
-    if txt == ADMIN_PASSWORD:
-        admins_autorizados.add(user_id)
-        guardar_admins()
-        modo_visualizacion.discard(user_id)
-        guardar_modo_visualizacion()
-        estado_panel[user_id] = {"step": "idle"}
-        await update.message.reply_text(
-            "✅ Modo administrador activado.",
-            reply_markup=menu_admin_principal()
-        )
-        return
-
-    if txt == VIEW_PASSWORD_ADMIN:
-        if es_admin_registrado(user_id):
-            modo_visualizacion.add(user_id)
-            guardar_modo_visualizacion()
-            if user_id not in estado_usuario:
-                estado_usuario[user_id] = {}
-            estado_usuario[user_id]["acceso"] = True
-            await update.message.reply_text("👁️ Modo visualización activado.")
-            await enviar_menu_usuario(context.bot, chat.id, user_id)
-        else:
-            await update.message.reply_text("❌ Contraseña incorrecta.")
-        return
-
-    if not is_admin(user_id):
-        cmd_doc = col_comandos.find_one({"code": txt, "activo": True})
-        if cmd_doc:
-            if cmd_doc.get("usado"):
-                await update.message.reply_text("⚠️ Esta contraseña ya fue usada.")
-                return
-            col_comandos.update_one({"code": txt}, {"$set": {"usado": True, "user_id": user_id}})
-            if user_id not in estado_usuario:
-                estado_usuario[user_id] = {}
-            estado_usuario[user_id]["acceso"] = True
-            await update.message.reply_text("✅ Acceso concedido.")
-            await enviar_menu_usuario(context.bot, chat.id, user_id)
-            return
-        await update.message.reply_text("❌ Contraseña incorrecta.")
-        return
-
-    if user_id not in estado_panel:
-        estado_panel[user_id] = {"step": "idle"}
-
-    step = estado_panel[user_id].get("step", "idle")
-
-    if step == "esperando_nombre_cat":
-        nombre = text.strip()
-        if not nombre:
-            await update.message.reply_text("⚠️ Nombre inválido."); return
-        key = normalizar_key(nombre)
-        col_categorias.update_one({"key": key}, {"$set": {"key": key, "nombre": nombre}}, upsert=True)
-        estado_panel[user_id]["step"] = "idle"
-        estado_panel[user_id]["cat_temp"] = key
-        await update.message.reply_text(
-            f"✅ Categoría *{nombre}* creada/actualizada.",
-            parse_mode="Markdown",
-            reply_markup=menu_editar_categoria(key)
-        )
-        return
-
-    if step == "subiendo_media":
-        cat_key = estado_panel[user_id].get("cat_temp")
-        msg = update.message
-        file_id = None; file_unique_id = None; tipo = None
-
-        if msg.photo:
-            file_id = msg.photo[-1].file_id
-            file_unique_id = msg.photo[-1].file_unique_id
-            tipo = "photo"
-        elif msg.video:
-            file_id = msg.video.file_id
-            file_unique_id = msg.video.file_unique_id
-            tipo = "video"
-        elif msg.document:
-            file_id = msg.document.file_id
+                file_id = msg.document.file_id
             file_unique_id = msg.document.file_unique_id
             tipo = "document"
 
@@ -497,14 +391,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg_key = partes[2]
 
         if tipo_edicion == "texto":
+            # Solo se toca el campo "text". Multimedia y botones quedan intactos.
             save_mensaje_bot(msg_key, "text", text.strip() or None)
             estado_panel[user_id]["step"] = "idle"
             back = estado_panel[user_id].get("back_cb", "adm_mensajes")
             await update.message.reply_text(
-                "✅ Texto guardado.",
+                "✅ Texto guardado. La multimedia y los botones (si tenía) no se tocaron.",
                 reply_markup=menu_editor_mensaje(msg_key, back)
             )
         elif tipo_edicion == "media":
+            # Solo se toca la multimedia. Texto y botones quedan intactos.
             if update.message.photo:
                 save_mensaje_bot(msg_key, "media_file_id", update.message.photo[-1].file_id)
                 save_mensaje_bot(msg_key, "media_type", "photo")
@@ -516,15 +412,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             estado_panel[user_id]["step"] = "idle"
             back = estado_panel[user_id].get("back_cb", "adm_mensajes")
             await update.message.reply_text(
-                "✅ Multimedia guardada.",
+                "✅ Multimedia guardada. El texto y los botones (si tenía) no se tocaron.",
                 reply_markup=menu_editor_mensaje(msg_key, back)
             )
         elif tipo_edicion == "botones":
+            # Solo se tocan los botones. Texto y multimedia quedan intactos.
             save_mensaje_bot(msg_key, "botones_raw", text.strip() or None)
             estado_panel[user_id]["step"] = "idle"
             back = estado_panel[user_id].get("back_cb", "adm_mensajes")
             await update.message.reply_text(
-                "✅ Botones guardados.",
+                "✅ Botones guardados. El texto y la multimedia (si tenía) no se tocaron.",
                 reply_markup=menu_editor_mensaje(msg_key, back)
             )
         return
@@ -759,9 +656,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg_key = resto[len("texto_"):]
             estado_panel[user_id]["step"] = f"msgedit_texto_{msg_key}"
             await query.edit_message_text(
-                f"📝 Envía el nuevo texto para este mensaje:\n\n"
-                f"Puedes usar:\n`[TEXTO]:` tu texto\n`[BOTONES]:` botones",
-                parse_mode="Markdown",
+                "📝 Envía el nuevo texto para este mensaje.\n\n"
+                "Esto reemplaza SOLO el texto — la multimedia y los botones que ya "
+                "tenía (si los tenía) se mantienen sin cambios.",
                 reply_markup=boton_atras(f"adm_msgedit_preview_{msg_key}")
             )
             return
@@ -781,7 +678,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg_key = resto[len("media_"):]
             estado_panel[user_id]["step"] = f"msgedit_media_{msg_key}"
             await query.edit_message_text(
-                "🖼️ Envía la foto o video:",
+                "🖼️ Envía la foto o video.\n\n"
+                "Esto reemplaza SOLO la multimedia — el texto y los botones se mantienen sin cambios.",
                 reply_markup=boton_atras(f"adm_msgedit_preview_{msg_key}")
             )
             return
@@ -790,7 +688,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg_key = resto[len("botones_"):]
             estado_panel[user_id]["step"] = f"msgedit_botones_{msg_key}"
             await query.edit_message_text(
-                "🔘 Envía los botones:\n\n"
+                "🔘 Envía los botones. Esto reemplaza SOLO los botones — el texto y la "
+                "multimedia se mantienen sin cambios.\n\n"
                 "`Nombre - nombreClave` → abre categoría\n"
                 "`Nombre - menu` → menú principal\n"
                 "`Nombre - popup:texto` → ventana emergente\n\n"
