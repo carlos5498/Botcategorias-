@@ -2,9 +2,10 @@ import os
 import logging
 import threading
 import hashlib
+import math
 from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -25,6 +26,7 @@ MONGO_URL = os.getenv("MONGO_URL")
 ADMIN_PASSWORD = "Carlos13mar"
 VIEW_PASSWORD_ADMIN = "Carlos13mar02"
 PAGE_SIZE = 50
+ALBUM_SIZE = 10
 
 client = MongoClient(MONGO_URL)
 db = client['bot_almacenamiento_db']
@@ -33,7 +35,7 @@ col_media = db['media']
 col_mensajes = db['mensajes_bot']
 col_comandos = db['comandos_acceso']
 col_botones_data = db['botones_data']
-col_estado_bot = db['estado_bot']  # persistencia de admins / modo visualización
+col_estado_bot = db['estado_bot']
 
 admins_autorizados = set()
 modo_visualizacion = set()
@@ -104,6 +106,12 @@ def get_media_categoria(cat_key):
 def media_count(cat_key):
     return col_media.count_documents({"categoria_key": cat_key})
 
+def total_paginas(cat_key):
+    total = media_count(cat_key)
+    if total == 0:
+        return 0
+    return math.ceil(total / PAGE_SIZE)
+
 # --- BOTONES ---
 
 def guardar_short_id(texto):
@@ -119,8 +127,6 @@ def construir_boton_usuario(titulo, accion, user_id=None):
     accion_lower = accion.lower().strip()
     if accion_lower == "menu":
         return InlineKeyboardButton(titulo, callback_data="usr_menu")
-    if accion_lower == "siguientepagina":
-        return InlineKeyboardButton(titulo, callback_data="usr_siguiente")
     if accion_lower.startswith("popup:"):
         short_id = guardar_short_id(accion.split(":", 1)[1].strip())
         return InlineKeyboardButton(titulo, callback_data=f"cpopup_{short_id}")
@@ -171,6 +177,52 @@ async def enviar_mensaje_doc(bot, chat_id, doc, user_id=None, pagina=None):
     elif texto:
         await bot.send_message(chat_id=chat_id, text=texto, reply_markup=markup, parse_mode="Markdown")
 
+# --- ENVÍO EN ÁLBUMES ---
+
+async def enviar_media_en_albums(bot, chat_id, items):
+    for i in range(0, len(items), ALBUM_SIZE):
+        chunk = items[i:i + ALBUM_SIZE]
+        try:
+            if len(chunk) == 1:
+                item = chunk[0]
+                if item["tipo"] == "photo":
+                    await bot.send_photo(chat_id=chat_id, photo=item["file_id"])
+                elif item["tipo"] == "video":
+                    await bot.send_video(chat_id=chat_id, video=item["file_id"])
+            else:
+                media_group = []
+                for item in chunk:
+                    if item["tipo"] == "photo":
+                        media_group.append(InputMediaPhoto(item["file_id"]))
+                    elif item["tipo"] == "video":
+                        media_group.append(InputMediaVideo(item["file_id"]))
+                if media_group:
+                    await bot.send_media_group(chat_id=chat_id, media=media_group)
+        except Exception as e:
+            logging.warning(f"Error enviando álbum: {e}")
+
+# --- SELECTOR DE PÁGINAS ---
+
+def menu_selector_paginas(cat_key, back_cb="usr_menu"):
+    total_pag = total_paginas(cat_key)
+    keyboard = []
+    row = []
+    for i in range(1, total_pag + 1):
+        row.append(InlineKeyboardButton(str(i), callback_data=f"usr_pag_{cat_key}_{i}"))
+        if len(row) == 5:
+            keyboard.append(row); row = []
+    if row:
+        keyboard.append(row)
+    keyboard.append([InlineKeyboardButton("⬅️ Atrás", callback_data=back_cb)])
+    return InlineKeyboardMarkup(keyboard)
+
+async def enviar_selector_paginas(bot, chat_id, cat_key, texto="Selecciona tu página:", back_cb="usr_menu"):
+    if total_paginas(cat_key) == 0:
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Atrás", callback_data=back_cb)]])
+        await bot.send_message(chat_id=chat_id, text="Esta categoría aún no tiene contenido.", reply_markup=markup)
+        return
+    await bot.send_message(chat_id=chat_id, text=texto, reply_markup=menu_selector_paginas(cat_key, back_cb))
+
 # --- MENÚ USUARIO ---
 
 async def enviar_menu_usuario(bot, chat_id, user_id):
@@ -203,46 +255,21 @@ async def enviar_pagina_categoria(bot, chat_id, user_id, cat_key, pagina):
     pagina_media = media_list[inicio:fin]
 
     if not pagina_media:
-        markup = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Menú", callback_data="usr_menu")]])
-        await bot.send_message(chat_id=chat_id, text="Esta categoría aún no tiene contenido.", reply_markup=markup)
+        await enviar_selector_paginas(bot, chat_id, cat_key)
         return
 
     doc_inicial = get_mensaje_bot(f"inicial_{cat_key}")
     if doc_inicial.get("text") or doc_inicial.get("media_file_id"):
         await enviar_mensaje_doc(bot, chat_id, doc_inicial, user_id, pagina + 1)
 
-    for item in pagina_media:
-        try:
-            if item["tipo"] == "photo":
-                await bot.send_photo(chat_id=chat_id, photo=item["file_id"])
-            elif item["tipo"] == "video":
-                await bot.send_video(chat_id=chat_id, video=item["file_id"])
-        except Exception as e:
-            logging.warning(f"Error enviando media: {e}")
+    await enviar_media_en_albums(bot, chat_id, pagina_media)
 
-    hay_mas = fin < total
     doc_final = get_mensaje_bot(f"final_{cat_key}")
-
     if doc_final.get("text") or doc_final.get("media_file_id") or doc_final.get("botones_raw"):
         await enviar_mensaje_doc(bot, chat_id, doc_final, user_id, pagina + 1)
-    else:
-        if hay_mas:
-            keyboard = [
-                [
-                    InlineKeyboardButton("⬅️ Menú", callback_data="usr_menu"),
-                    InlineKeyboardButton("Siguiente página ▶️", callback_data="usr_siguiente")
-                ]
-            ]
-            texto_final = f"Página {pagina + 1} enviada."
-        else:
-            keyboard = [[InlineKeyboardButton("⬅️ Menú", callback_data="usr_menu")]]
-            texto_final = "🏁 Llegaste al final de esta categoría."
 
-        await bot.send_message(
-            chat_id=chat_id,
-            text=texto_final,
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
+    # Selector de páginas siempre al final
+    await enviar_selector_paginas(bot, chat_id, cat_key)
 
 # --- TECLADOS ADMIN ---
 
@@ -346,7 +373,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     txt = text.strip()
 
-    # --- CONTRASEÑAS (siempre revisadas primero) ---
     if txt == ADMIN_PASSWORD:
         admins_autorizados.add(user_id)
         guardar_admins()
@@ -372,7 +398,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ Contraseña incorrecta.")
         return
 
-    # --- USUARIO NORMAL (o admin en modo visualización) ---
     if not is_admin(user_id):
         cmd_doc = col_comandos.find_one({"code": txt, "activo": True})
         if cmd_doc:
@@ -389,7 +414,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Contraseña incorrecta.")
         return
 
-    # --- ADMIN: captura de pasos ---
     if user_id not in estado_panel:
         estado_panel[user_id] = {"step": "idle"}
 
@@ -426,7 +450,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if file_id:
             if col_media.find_one({"categoria_key": cat_key, "file_unique_id": file_unique_id}):
-                pass  # Duplicado: se ignora en silencio, sin responder
+                pass
             else:
                 orden = media_count(cat_key)
                 col_media.insert_one({
@@ -436,7 +460,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "tipo": tipo,
                     "orden": orden
                 })
-                # Sin mensaje de "Guardado" por cada archivo — el total se ve al pulsar Listo
         else:
             await update.message.reply_text(
                 "⚠️ Solo se aceptan fotos y videos.",
@@ -500,7 +523,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user_id not in estado_usuario:
             estado_usuario[user_id] = {}
         estado_usuario[user_id].pop("categoria_key", None)
-        estado_usuario[user_id].pop("pagina", None)
         try:
             await query.message.delete()
         except: pass
@@ -512,19 +534,19 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user_id not in estado_usuario:
             estado_usuario[user_id] = {}
         estado_usuario[user_id]["categoria_key"] = cat_key
-        estado_usuario[user_id]["pagina"] = 0
         try:
             await query.message.delete()
         except: pass
-        await enviar_pagina_categoria(context.bot, query.message.chat_id, user_id, cat_key, 0)
+        await enviar_selector_paginas(context.bot, query.message.chat_id, cat_key)
         return
 
-    if data == "usr_siguiente":
+    if data.startswith("usr_pag_"):
+        resto = data[len("usr_pag_"):]
+        cat_key, pag_str = resto.rsplit("_", 1)
+        pagina = int(pag_str) - 1
         if user_id not in estado_usuario:
-            await query.answer("⚠️ Sesión expirada.", show_alert=True); return
-        cat_key = estado_usuario[user_id].get("categoria_key")
-        pagina = estado_usuario[user_id].get("pagina", 0) + 1
-        estado_usuario[user_id]["pagina"] = pagina
+            estado_usuario[user_id] = {}
+        estado_usuario[user_id]["categoria_key"] = cat_key
         try:
             await query.message.delete()
         except: pass
@@ -699,9 +721,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cat = get_categoria(cat_key)
         await query.edit_message_text(
             f"✏️ Mensaje final de *{cat['nombre']}*\n"
-            f"(Se envía después de los archivos)\n\n"
-            f"Variables: `{{MENTION}}` `{{PAGINA}}`\n"
-            f"Botones especiales: `Nombre - siguientepagina` `Nombre - menu`",
+            f"(Se envía después de los archivos, antes del selector de páginas)\n\n"
+            f"Variables: `{{MENTION}}` `{{PAGINA}}`",
             parse_mode="Markdown",
             reply_markup=menu_editor_mensaje(f"final_{cat_key}", "adm_mensajes")
         )
@@ -747,7 +768,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "🔘 Envía los botones:\n\n"
                 "`Nombre - nombreClave` → abre categoría\n"
                 "`Nombre - menu` → menú principal\n"
-                "`Nombre - siguientepagina` → siguiente página\n"
                 "`Nombre - popup:texto` → ventana emergente\n\n"
                 "Varios en fila: separa con ` && `\n"
                 "Varias filas: una por línea",
@@ -854,7 +874,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             f"🗑️ Comando `{code}` eliminado.",
             parse_mode="Markdown",
-            reply_markup=menu_categorias_admin() if False else InlineKeyboardMarkup(
+            reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("⬅️ Atrás", callback_data="adm_gestionar_cmds")]]
             )
         )
