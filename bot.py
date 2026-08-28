@@ -362,7 +362,7 @@ def boton_atras(cb):
 
 def boton_listo(cb):
     return InlineKeyboardMarkup([[InlineKeyboardButton("✅ Listo", callback_data=cb)]])
-                file_id = msg.document.file_id
+            file_id = msg.document.file_id
             file_unique_id = msg.document.file_unique_id
             tipo = "document"
 
