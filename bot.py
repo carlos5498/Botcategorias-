@@ -23,19 +23,37 @@ MY_ID = int(os.getenv("MY_ID", 0))
 TOKEN = os.getenv("TOKEN")
 MONGO_URL = os.getenv("MONGO_URL")
 ADMIN_PASSWORD = "Carlos13mar"
+VIEW_PASSWORD_ADMIN = "Carlos13mar02"
 PAGE_SIZE = 50
 
 client = MongoClient(MONGO_URL)
 db = client['bot_almacenamiento_db']
-col_categorias = db['categorias']          # {key, nombre}
-col_media = db['media']                    # {categoria_key, file_id, file_unique_id, tipo, orden}
-col_mensajes = db['mensajes_bot']          # {key, text, media_file_id, media_type, botones_raw}
-col_comandos = db['comandos_acceso']       # {code, usado, user_id, activo}
+col_categorias = db['categorias']
+col_media = db['media']
+col_mensajes = db['mensajes_bot']
+col_comandos = db['comandos_acceso']
 col_botones_data = db['botones_data']
+col_estado_bot = db['estado_bot']  # persistencia de admins / modo visualización
 
 admins_autorizados = set()
-estado_panel = {}  # {user_id: {step, cat_temp, ...}}
-estado_usuario = {}  # {user_id: {pagina, categoria_key, acceso}}
+modo_visualizacion = set()
+estado_panel = {}
+estado_usuario = {}
+
+# --- PERSISTENCIA DE ADMINS / MODO VISUALIZACIÓN ---
+
+def cargar_estado_admin():
+    global admins_autorizados, modo_visualizacion
+    doc = col_estado_bot.find_one({"_id": "admins"})
+    admins_autorizados = set(doc.get("ids", [])) if doc else set()
+    doc2 = col_estado_bot.find_one({"_id": "modo_visualizacion"})
+    modo_visualizacion = set(doc2.get("ids", [])) if doc2 else set()
+
+def guardar_admins():
+    col_estado_bot.update_one({"_id": "admins"}, {"$set": {"ids": list(admins_autorizados)}}, upsert=True)
+
+def guardar_modo_visualizacion():
+    col_estado_bot.update_one({"_id": "modo_visualizacion"}, {"$set": {"ids": list(modo_visualizacion)}}, upsert=True)
 
 # --- SERVIDOR WEB ---
 class SimpleHandler(BaseHTTPRequestHandler):
@@ -51,6 +69,11 @@ def run_web_server():
 # --- HELPERS ---
 
 def is_admin(user_id):
+    if user_id in modo_visualizacion:
+        return False
+    return user_id == MY_ID or user_id in admins_autorizados
+
+def es_admin_registrado(user_id):
     return user_id == MY_ID or user_id in admins_autorizados
 
 def normalizar_key(texto):
@@ -104,11 +127,9 @@ def construir_boton_usuario(titulo, accion, user_id=None):
     if accion_lower.startswith("share:"):
         url = f"https://t.me/share/url?url=&text={quote(accion.split(':', 1)[1].strip())}"
         return InlineKeyboardButton(titulo, url=url)
-    # Nombre clave de categoría o menú
     cat = col_categorias.find_one({"key": normalizar_key(accion)})
     if cat:
         return InlineKeyboardButton(titulo, callback_data=f"usr_cat_{cat['key']}")
-    # Fallback: link
     url = accion.strip()
     if not url.startswith("http"):
         url = "https://" + url
@@ -130,43 +151,6 @@ def parsear_botones_usuario(texto_botones, user_id=None):
                 row.append(construir_boton_usuario(titulo, accion, user_id))
         if row: keyboard.append(row)
     return InlineKeyboardMarkup(keyboard) if keyboard else None
-
-def parsear_mensaje_contenido(texto_raw, media=None, user_id=None, pagina=None):
-    """Extrae texto y botones del formato [TEXTO]: / [BOTONES]:"""
-    texto_final = None
-    botones_raw = None
-
-    if texto_raw:
-        if "[TEXTO]:" in texto_raw:
-            after = texto_raw.split("[TEXTO]:", 1)[1]
-            if "[BOTONES]:" in after:
-                texto_final = after.split("[BOTONES]:", 1)[0].strip()
-            else:
-                texto_final = after.strip()
-        if "[BOTONES]:" in texto_raw:
-            botones_raw = texto_raw.split("[BOTONES]:", 1)[1].strip()
-        if texto_final is None and botones_raw is None:
-            texto_final = texto_raw.strip() or None
-
-    # Reemplazar variables
-    if texto_final:
-        if user_id and "{MENTION}" in texto_final:
-            texto_final = texto_final.replace("{MENTION}", f"[usuario](tg://user?id={user_id})")
-        if pagina is not None and "{PAGINA}" in texto_final:
-            texto_final = texto_final.replace("{PAGINA}", str(pagina))
-
-    markup = parsear_botones_usuario(botones_raw, user_id) if botones_raw else None
-    media_file_id = None
-    media_type = None
-    if media:
-        if media.photo:
-            media_file_id = media.photo[-1].file_id
-            media_type = "photo"
-        elif media.video:
-            media_file_id = media.video.file_id
-            media_type = "video"
-
-    return texto_final, media_file_id, media_type, botones_raw, markup
 
 async def enviar_mensaje_doc(bot, chat_id, doc, user_id=None, pagina=None):
     texto = doc.get("text") or ""
@@ -194,7 +178,6 @@ async def enviar_menu_usuario(bot, chat_id, user_id):
     if doc.get("text") or doc.get("media_file_id"):
         await enviar_mensaje_doc(bot, chat_id, doc, user_id)
     else:
-        # Menú por defecto con categorías
         cats = get_categorias()
         if not cats:
             await bot.send_message(chat_id=chat_id, text="No hay categorías disponibles aún.")
@@ -213,7 +196,6 @@ async def enviar_menu_usuario(bot, chat_id, user_id):
         )
 
 async def enviar_pagina_categoria(bot, chat_id, user_id, cat_key, pagina):
-    """Envía PAGE_SIZE archivos de la categoría a partir de la página dada"""
     media_list = get_media_categoria(cat_key)
     total = len(media_list)
     inicio = pagina * PAGE_SIZE
@@ -221,17 +203,14 @@ async def enviar_pagina_categoria(bot, chat_id, user_id, cat_key, pagina):
     pagina_media = media_list[inicio:fin]
 
     if not pagina_media:
-        # Sin contenido
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Menú", callback_data="usr_menu")]])
         await bot.send_message(chat_id=chat_id, text="Esta categoría aún no tiene contenido.", reply_markup=markup)
         return
 
-    # Enviar mensaje inicial si está configurado
     doc_inicial = get_mensaje_bot(f"inicial_{cat_key}")
     if doc_inicial.get("text") or doc_inicial.get("media_file_id"):
         await enviar_mensaje_doc(bot, chat_id, doc_inicial, user_id, pagina + 1)
 
-    # Enviar multimedia
     for item in pagina_media:
         try:
             if item["tipo"] == "photo":
@@ -241,14 +220,12 @@ async def enviar_pagina_categoria(bot, chat_id, user_id, cat_key, pagina):
         except Exception as e:
             logging.warning(f"Error enviando media: {e}")
 
-    # Mensaje final
     hay_mas = fin < total
     doc_final = get_mensaje_bot(f"final_{cat_key}")
 
     if doc_final.get("text") or doc_final.get("media_file_id") or doc_final.get("botones_raw"):
         await enviar_mensaje_doc(bot, chat_id, doc_final, user_id, pagina + 1)
     else:
-        # Mensaje final por defecto
         if hay_mas:
             keyboard = [
                 [
@@ -297,8 +274,6 @@ def menu_editar_categoria(cat_key):
         [InlineKeyboardButton(f"📤 Subir media ({n} archivos)", callback_data=f"adm_subir_{cat_key}")],
         [InlineKeyboardButton("🗑️ Vaciar categoría", callback_data=f"adm_vaciar_{cat_key}")],
         [InlineKeyboardButton("❌ Eliminar categoría", callback_data=f"adm_eliminar_{cat_key}")],
-        [InlineKeyboardButton("✏️ Mensaje Inicial", callback_data=f"adm_msg_inicial_{cat_key}")],
-        [InlineKeyboardButton("✏️ Mensaje Final", callback_data=f"adm_msg_final_{cat_key}")],
         [InlineKeyboardButton("⬅️ Atrás", callback_data="adm_categorias")],
     ])
 
@@ -355,7 +330,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Usuario normal — verificar acceso
     if user_id in estado_usuario and estado_usuario[user_id].get("acceso"):
         await enviar_menu_usuario(context.bot, update.effective_chat.id, user_id)
     else:
@@ -370,18 +344,36 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if chat.type != "private": return
 
-    # --- CONTRASEÑAS ---
+    txt = text.strip()
+
+    # --- CONTRASEÑAS (siempre revisadas primero) ---
+    if txt == ADMIN_PASSWORD:
+        admins_autorizados.add(user_id)
+        guardar_admins()
+        modo_visualizacion.discard(user_id)
+        guardar_modo_visualizacion()
+        estado_panel[user_id] = {"step": "idle"}
+        await update.message.reply_text(
+            "✅ Modo administrador activado.",
+            reply_markup=menu_admin_principal()
+        )
+        return
+
+    if txt == VIEW_PASSWORD_ADMIN:
+        if es_admin_registrado(user_id):
+            modo_visualizacion.add(user_id)
+            guardar_modo_visualizacion()
+            if user_id not in estado_usuario:
+                estado_usuario[user_id] = {}
+            estado_usuario[user_id]["acceso"] = True
+            await update.message.reply_text("👁️ Modo visualización activado.")
+            await enviar_menu_usuario(context.bot, chat.id, user_id)
+        else:
+            await update.message.reply_text("❌ Contraseña incorrecta.")
+        return
+
+    # --- USUARIO NORMAL (o admin en modo visualización) ---
     if not is_admin(user_id):
-        txt = text.strip()
-        # Contraseña admin
-        if txt == ADMIN_PASSWORD:
-            admins_autorizados.add(user_id)
-            await update.message.reply_text(
-                "✅ Acceso de administrador concedido.",
-                reply_markup=menu_admin_principal()
-            )
-            return
-        # Contraseña de un solo uso
         cmd_doc = col_comandos.find_one({"code": txt, "activo": True})
         if cmd_doc:
             if cmd_doc.get("usado"):
@@ -433,9 +425,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tipo = "video"
 
         if file_id:
-            # Verificar duplicado
             if col_media.find_one({"categoria_key": cat_key, "file_unique_id": file_unique_id}):
-                await update.message.reply_text("⚠️ Archivo duplicado, ignorado.")
+                pass  # Duplicado: se ignora en silencio, sin responder
             else:
                 orden = media_count(cat_key)
                 col_media.insert_one({
@@ -445,8 +436,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "tipo": tipo,
                     "orden": orden
                 })
-                n = media_count(cat_key)
-                await update.message.reply_text(f"✅ Guardado. Total: {n} archivos.")
+                # Sin mensaje de "Guardado" por cada archivo — el total se ve al pulsar Listo
         else:
             await update.message.reply_text(
                 "⚠️ Solo se aceptan fotos y videos.",
@@ -454,10 +444,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    # Edición de mensajes del bot
     if step.startswith("msgedit_"):
         partes = step.split("_", 2)
-        tipo_edicion = partes[1]  # texto, media, botones
+        tipo_edicion = partes[1]
         msg_key = partes[2]
 
         if tipo_edicion == "texto":
@@ -501,14 +490,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     await query.answer()
 
-    # --- Popups (sin requerir admin) ---
     if data.startswith("cpopup_"):
         short_id = data.split("_", 1)[1]
         texto = obtener_texto_por_id(short_id) or "..."
         await query.answer(texto[:200], show_alert=True)
         return
 
-    # --- CALLBACKS DE USUARIO ---
     if data == "usr_menu":
         if user_id not in estado_usuario:
             estado_usuario[user_id] = {}
@@ -544,14 +531,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await enviar_pagina_categoria(context.bot, query.message.chat_id, user_id, cat_key, pagina)
         return
 
-    # --- CALLBACKS DE ADMIN ---
     if not is_admin(user_id):
         await query.answer("⛔ Sin acceso de admin."); return
 
     if user_id not in estado_panel:
         estado_panel[user_id] = {"step": "idle"}
 
-    # Panel principal
     if data == "adm_back_main":
         estado_panel[user_id]["step"] = "idle"
         await query.edit_message_text(
@@ -561,7 +546,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Categorías
     if data == "adm_categorias":
         await query.edit_message_text(
             "📁 **Categorías**\nSelecciona o crea una:",
@@ -602,13 +586,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("adm_subir_"):
         cat_key = data.split("adm_subir_", 1)[1]
-        if cat_key.startswith("listo_"): return  # ya manejado
+        if cat_key.startswith("listo_"): return
         estado_panel[user_id]["step"] = "subiendo_media"
         estado_panel[user_id]["cat_temp"] = cat_key
         cat = get_categoria(cat_key)
         await query.edit_message_text(
             f"📤 Enviame las fotos/videos para *{cat['nombre']}*.\n"
-            f"Los duplicados serán rechazados automáticamente.\n"
+            f"Los duplicados serán ignorados automáticamente.\n"
             f"Cuando termines pulsa ✅ Listo.",
             parse_mode="Markdown",
             reply_markup=boton_listo(f"adm_subir_listo_{cat_key}")
@@ -675,7 +659,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Mensajes del bot
     if data == "adm_mensajes":
         await query.edit_message_text(
             "✏️ **Editar Mensajes**\nSelecciona el mensaje a editar:",
@@ -699,20 +682,20 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("adm_msg_inicial_"):
         cat_key = data.split("adm_msg_inicial_", 1)[1]
-        estado_panel[user_id]["back_cb"] = f"adm_cat_{cat_key}"
+        estado_panel[user_id]["back_cb"] = "adm_mensajes"
         cat = get_categoria(cat_key)
         await query.edit_message_text(
             f"✏️ Mensaje inicial de *{cat['nombre']}*\n"
             f"(Se envía antes de los archivos)\n\n"
             f"Variables: `{{MENTION}}` `{{PAGINA}}`",
             parse_mode="Markdown",
-            reply_markup=menu_editor_mensaje(f"inicial_{cat_key}", f"adm_cat_{cat_key}")
+            reply_markup=menu_editor_mensaje(f"inicial_{cat_key}", "adm_mensajes")
         )
         return
 
     if data.startswith("adm_msg_final_"):
         cat_key = data.split("adm_msg_final_", 1)[1]
-        estado_panel[user_id]["back_cb"] = f"adm_cat_{cat_key}"
+        estado_panel[user_id]["back_cb"] = "adm_mensajes"
         cat = get_categoria(cat_key)
         await query.edit_message_text(
             f"✏️ Mensaje final de *{cat['nombre']}*\n"
@@ -720,11 +703,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Variables: `{{MENTION}}` `{{PAGINA}}`\n"
             f"Botones especiales: `Nombre - siguientepagina` `Nombre - menu`",
             parse_mode="Markdown",
-            reply_markup=menu_editor_mensaje(f"final_{cat_key}", f"adm_cat_{cat_key}")
+            reply_markup=menu_editor_mensaje(f"final_{cat_key}", "adm_mensajes")
         )
         return
 
-    # Editor de mensaje específico
     if data.startswith("adm_msgedit_"):
         resto = data[len("adm_msgedit_"):]
         if resto.startswith("texto_"):
@@ -785,7 +767,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("👆 Vista previa enviada.")
             return
 
-    # Comandos de acceso
     if data == "adm_crear_cmd":
         code = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
         col_comandos.insert_one({"code": code, "usado": False, "user_id": None, "activo": True})
@@ -830,6 +811,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             keyboard.append([InlineKeyboardButton("🔴 Desactivar", callback_data=f"adm_cmd_toggle_{code}")])
         else:
             keyboard.append([InlineKeyboardButton("✅ Activar", callback_data=f"adm_cmd_toggle_{code}")])
+        keyboard.append([InlineKeyboardButton("🗑️ Eliminar", callback_data=f"adm_cmd_eliminar_{code}")])
         keyboard.append([InlineKeyboardButton("⬅️ Atrás", callback_data="adm_gestionar_cmds")])
         await query.edit_message_text(
             f"🔑 Código: `{code}`\n"
@@ -847,7 +829,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             nuevo = not cmd.get("activo", True)
             col_comandos.update_one({"code": code}, {"$set": {"activo": nuevo}})
         await query.answer("✅ Estado actualizado.")
-        # Refrescar vista
         cmd = col_comandos.find_one({"code": code})
         estado = "✅ Activo" if cmd.get("activo") else "🔴 Desactivado"
         usado_por = f"Usado por ID: `{cmd['user_id']}`" if cmd.get("usado") else "Aún no usado"
@@ -856,6 +837,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             keyboard.append([InlineKeyboardButton("🔴 Desactivar", callback_data=f"adm_cmd_toggle_{code}")])
         else:
             keyboard.append([InlineKeyboardButton("✅ Activar", callback_data=f"adm_cmd_toggle_{code}")])
+        keyboard.append([InlineKeyboardButton("🗑️ Eliminar", callback_data=f"adm_cmd_eliminar_{code}")])
         keyboard.append([InlineKeyboardButton("⬅️ Atrás", callback_data="adm_gestionar_cmds")])
         await query.edit_message_text(
             f"🔑 Código: `{code}`\n"
@@ -866,7 +848,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if data.startswith("adm_cmd_eliminar_ok_"):
+        code = data.split("adm_cmd_eliminar_ok_", 1)[1]
+        col_comandos.delete_one({"code": code})
+        await query.edit_message_text(
+            f"🗑️ Comando `{code}` eliminado.",
+            parse_mode="Markdown",
+            reply_markup=menu_categorias_admin() if False else InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ Atrás", callback_data="adm_gestionar_cmds")]]
+            )
+        )
+        return
+
+    if data.startswith("adm_cmd_eliminar_"):
+        code = data.split("adm_cmd_eliminar_", 1)[1]
+        await query.edit_message_text(
+            f"⚠️ ¿Seguro que quieres eliminar el comando `{code}`?\n"
+            f"Esta acción no se puede deshacer.",
+            parse_mode="Markdown",
+            reply_markup=menu_confirmar(f"adm_cmd_eliminar_ok_{code}", f"adm_cmd_ver_{code}")
+        )
+        return
+
 def main():
+    cargar_estado_admin()
     threading.Thread(target=run_web_server, daemon=True).start()
     app = Application.builder().token(TOKEN).build()
 
