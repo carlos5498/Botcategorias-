@@ -3,6 +3,9 @@ import logging
 import threading
 import hashlib
 import math
+import json
+import re
+import urllib.request
 from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo
@@ -28,8 +31,43 @@ VIEW_PASSWORD_ADMIN = "Carlos13mar02"
 PAGE_SIZE = 50
 ALBUM_SIZE = 10
 
+# --- SEPARACIÓN AUTOMÁTICA DE BASE DE DATOS POR BOT ---
+# Todos los bots pueden compartir el mismo MONGO_URL (mismo cluster de Mongo)
+# sin que sus datos se mezclen: cada uno usa su propia "base de datos" dentro
+# de ese cluster, nombrada según su propio @username de Telegram (se obtiene
+# automáticamente a partir del TOKEN, sin que tengas que configurar nada extra
+# en Render). Si por algún motivo no se puede consultar (sin internet en el
+# arranque, error de Telegram, etc.) se usa un identificador derivado del
+# propio TOKEN, así que en ningún caso dos bots con TOKEN distinto van a
+# terminar compartiendo base de datos.
+#
+# Opcional: si quieres forzar tú mismo el nombre (por ejemplo para reusar la
+# base de datos de un bot que le cambiaste el username), define en Render la
+# variable de entorno BOT_DB_NAME con el nombre que quieras.
+
+def _sanitizar_nombre_db(texto):
+    texto = re.sub(r"[^a-zA-Z0-9_]", "_", texto).strip("_").lower()
+    return texto or "bot"
+
+def _obtener_nombre_db():
+    forzado = os.getenv("BOT_DB_NAME")
+    if forzado:
+        return f"bot_{_sanitizar_nombre_db(forzado)}_db"
+    try:
+        url = f"https://api.telegram.org/bot{TOKEN}/getMe"
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        username = data["result"]["username"]
+        return f"bot_{_sanitizar_nombre_db(username)}_db"
+    except Exception as e:
+        logging.warning(f"No se pudo obtener el username del bot para nombrar la DB, uso fallback: {e}")
+        return "bot_" + hashlib.md5((TOKEN or "sin_token").encode("utf-8")).hexdigest()[:12] + "_db"
+
+DB_NAME = _obtener_nombre_db()
+logging.info(f"Usando base de datos Mongo: {DB_NAME}")
+
 client = MongoClient(MONGO_URL)
-db = client['bot_almacenamiento_db']
+db = client[DB_NAME]
 col_categorias = db['categorias']
 col_media = db['media']
 col_mensajes = db['mensajes_bot']
@@ -61,7 +99,7 @@ def guardar_modo_visualizacion():
 class SimpleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers()
-        self.wfile.write(b"Bot Almacenamiento Activo")
+        self.wfile.write(f"Bot Almacenamiento Activo ({DB_NAME})".encode("utf-8"))
     def log_message(self, format, *args): pass
 
 def run_web_server():
@@ -947,7 +985,7 @@ def main():
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.ALL, handle_message))
 
-    print("Bot Almacenamiento Iniciado...")
+    print(f"Bot Almacenamiento Iniciado... (DB: {DB_NAME})")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__ == '__main__':
